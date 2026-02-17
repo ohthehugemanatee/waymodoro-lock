@@ -489,7 +489,8 @@ class PomodoroEnforcer:
             await asyncio.sleep(delay)
             if self.swaylock_proc and self.swaylock_proc.returncode is None:
                 self.logger.info("Transition timer fired — restarting swaylock with unlock visuals")
-                self.swaylock_proc.terminate()
+                # swaylock crashes to Red screen on SIGTERM, so use USR1 unlock and exit instead
+                self.swaylock_proc.send_signal(signal.SIGUSR1)
         except asyncio.CancelledError:
             pass
 
@@ -499,10 +500,14 @@ class PomodoroEnforcer:
             self._usb_task.cancel()
             self._usb_task = None
         if self.swaylock_proc and self.swaylock_proc.returncode is None:
-            self.swaylock_proc.terminate()
+            # swaylock crashes to Red screen on SIGTERM, so use USR1 unlock and exit instead
+            self.swaylock_proc.send_signal(signal.SIGUSR1)
             try:
                 await asyncio.wait_for(self.swaylock_proc.wait(), timeout=3)
             except asyncio.TimeoutError:
+                # try it again and log.
+                self.logger.error("swaylock did not exit on first SIGUSR1, sending again with a sigkill fallback")
+                self.swaylock_proc.send_signal(signal.SIGUSR1)
                 self.swaylock_proc.kill()
             self.logger.info("swaylock terminated")
         self.swaylock_proc = None
