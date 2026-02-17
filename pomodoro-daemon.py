@@ -4,12 +4,12 @@ pomodoro-daemon.py — Enforced Pomodoro timer for sway/wayland.
 
 Architecture:
   - Runs as a systemd user service
-  - Enforces breaks by launching swaylock with a random password (un-dismissable)
+  - Enforces breaks by launching swaylock (vanilla) in a re-lock loop
   - USB key override: polls for a token file on a mounted USB device
   - Exposes state via unix socket for CLI control and waybar integration
   - Logs overrides and completed cycles
 
-Author: Claude (Opus 4.6) for Peter Vertesi
+Author: Claude (Opus 4.6) for Campbell Vertesi
 License: MIT
 """
 
@@ -68,8 +68,6 @@ class Config:
     grace_period: int = LOCK_GRACE_PERIOD
     unlock_window: int = 60  # seconds before break end when password unlock is allowed
     background_dir: str = str(CONFIG_DIR / "backgrounds")  # dir of break images
-    background_blur: str = "10x3"  # blur for screenshot fallback
-    background_vignette: str = "0.3:0.5"  # vignette overlay
     usb_override_path: str = str(USB_OVERRIDE_PATH)
     swaylock_extra_args: list = field(default_factory=list)
 
@@ -223,7 +221,6 @@ class PomodoroEnforcer:
             self.logger.info(f"Paused with {self.state.paused_remaining:.0f}s remaining")
             await self._write_state()
         elif self.state.phase in (Phase.BREAK_SHORT, Phase.BREAK_LONG):
-            # Don't allow pausing during breaks — that defeats the purpose
             return "Cannot pause during break — take the break!"
 
     async def resume(self):
@@ -339,7 +336,7 @@ class PomodoroEnforcer:
         return str(chosen)
 
     def _swaylock_base_args(self) -> list:
-        """Common swaylock-effects arguments shared by all lock modes."""
+        """Common vanilla swaylock arguments shared by all lock modes."""
         return [
             "swaylock",
             "--font", "monospace",
@@ -350,28 +347,22 @@ class PomodoroEnforcer:
         ] + self.config.swaylock_extra_args
 
     def _swaylock_bg_args(self, image_path: Optional[str] = None) -> list:
-        """Background arguments: image with effects, or blurred screenshot fallback."""
-        args = []
+        """Background arguments: image or solid color fallback."""
         if image_path:
-            args += ["--image", image_path, "--scaling", "fill"]
-        else:
-            # Blurred screenshot of current desktop
-            args += ["--screenshots"]
-            args += ["--effect-blur", self.config.background_blur]
-        # Apply vignette to both modes — darkens edges, keeps indicator readable
-        args += ["--effect-vignette", self.config.background_vignette]
-        return args
+            return ["--image", image_path, "--scaling", "fill"]
+        # No image — solid color will be set by the enforced/unlockable cmd
+        return []
 
     def _swaylock_enforced_cmd(self, image_path: Optional[str] = None) -> list:
         """swaylock command for the enforced lock period (USB key required)."""
         return self._swaylock_base_args() + self._swaylock_bg_args(image_path) + [
-            "--color", "1a1a2eff",
+            "--color", "1a1a2eff",                 # dark background (behind image or solo)
             "--inside-color", "1a1a2eff",
-            "--ring-color", "f0a500ff",           # amber ring = enforced
+            "--ring-color", "f0a500ff",            # amber ring = enforced
             "--text-color", "f0a500ff",
-            "--key-hl-color", "ff6b6bff",          # red flash on keypress
+            "--key-hl-color", "ff6b6bff",           # red flash on keypress
             "--inside-ver-color", "1a1a2eff",
-            "--ring-ver-color", "ff6b6bff",         # red ring during verify
+            "--ring-ver-color", "ff6b6bff",          # red ring during verify
             "--text-ver-color", "ff6b6bff",
             "--text-wrong-color", "ff6b6bff",
             "--indicator-idle-visible",
@@ -394,16 +385,11 @@ class PomodoroEnforcer:
 
     async def _lock_screen(self):
         """Launch swaylock and manage the enforced → unlockable transition."""
-        self.logger.info("Locking screen with swaylock-effects")
+        self.logger.info("Locking screen with swaylock")
 
         # Pick one background image for this entire break
         image_path = self._pick_background_image()
 
-        # Strategy: run swaylock in a loop during the enforced period.
-        # If the user unlocks with their password, re-lock immediately.
-        # When the unlock window arrives, kill the current swaylock and
-        # re-launch with green "password accepted" visuals.
-        # USB override can end the break at any point.
         self._usb_task = asyncio.create_task(self._poll_usb_override())
         asyncio.create_task(self._swaylock_guard(image_path))
 
@@ -419,7 +405,6 @@ class PomodoroEnforcer:
             remaining = self.state.remaining()
             in_unlock_window = remaining <= self.config.unlock_window
 
-            # Pick the right visual mode
             if in_unlock_window and not transitioned_to_unlockable:
                 transitioned_to_unlockable = True
                 self.logger.info("Entering unlock window — switching to green lock screen")
@@ -435,6 +420,7 @@ class PomodoroEnforcer:
                 cmd = self._swaylock_enforced_cmd(image_path)
 
             try:
+                self.logger.info(f"Launching swaylock (enforced={not in_unlock_window})")
                 self.swaylock_proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=asyncio.subprocess.DEVNULL,
@@ -442,11 +428,8 @@ class PomodoroEnforcer:
                     stderr=asyncio.subprocess.DEVNULL,
                 )
 
+                transition_task = None
                 if not in_unlock_window:
-                    # During enforced period, also schedule a task to kill
-                    # and restart swaylock when the unlock window opens.
-                    # This ensures the visual transition happens even if
-                    # the user doesn't try to unlock.
                     time_until_unlockable = remaining - self.config.unlock_window
                     if time_until_unlockable > 0:
                         transition_task = asyncio.create_task(
@@ -455,8 +438,7 @@ class PomodoroEnforcer:
 
                 await self.swaylock_proc.wait()
 
-                # Cancel transition task if it's still pending
-                if not in_unlock_window and time_until_unlockable > 0:
+                if transition_task is not None:
                     transition_task.cancel()
 
                 # swaylock exited — figure out why
@@ -466,7 +448,6 @@ class PomodoroEnforcer:
                 # User unlocked manually. Check which window we're in.
                 remaining = self.state.remaining()
                 if remaining <= self.config.unlock_window:
-                    # Unlock window — password unlock is legitimate
                     self.logger.info(
                         f"User unlocked in final {self.config.unlock_window}s window "
                         f"({remaining:.0f}s remaining) — ending break"
@@ -474,7 +455,6 @@ class PomodoroEnforcer:
                     await self._end_break()
                     return
                 else:
-                    # Enforced period — re-lock
                     self.logger.info(
                         f"User unlocked during enforced period "
                         f"({remaining:.0f}s remaining) — re-locking"
@@ -484,31 +464,34 @@ class PomodoroEnforcer:
                 break
 
     async def _schedule_swaylock_transition(self, delay: float):
-        """Wait, then kill swaylock so the guard loop restarts it with new visuals."""
+        """Wait, then unlock swaylock so the guard loop restarts it with new visuals."""
         try:
             await asyncio.sleep(delay)
             if self.swaylock_proc and self.swaylock_proc.returncode is None:
                 self.logger.info("Transition timer fired — restarting swaylock with unlock visuals")
-                # swaylock crashes to Red screen on SIGTERM, so use USR1 unlock and exit instead
                 self.swaylock_proc.send_signal(signal.SIGUSR1)
         except asyncio.CancelledError:
             pass
 
     async def _kill_swaylock(self):
-        """Terminate swaylock gracefully."""
+        """Terminate swaylock gracefully via SIGUSR1 (unlock and exit)."""
         if self._usb_task:
             self._usb_task.cancel()
             self._usb_task = None
         if self.swaylock_proc and self.swaylock_proc.returncode is None:
-            # swaylock crashes to Red screen on SIGTERM, so use USR1 unlock and exit instead
             self.swaylock_proc.send_signal(signal.SIGUSR1)
             try:
                 await asyncio.wait_for(self.swaylock_proc.wait(), timeout=3)
             except asyncio.TimeoutError:
-                # try it again and log.
-                self.logger.error("swaylock did not exit on first SIGUSR1, sending again with a sigkill fallback")
-                self.swaylock_proc.send_signal(signal.SIGUSR1)
-                self.swaylock_proc.kill()
+                self.logger.error("swaylock did not exit on SIGUSR1, sending again + SIGKILL fallback")
+                try:
+                    self.swaylock_proc.send_signal(signal.SIGUSR1)
+                except ProcessLookupError:
+                    pass
+                try:
+                    self.swaylock_proc.kill()
+                except ProcessLookupError:
+                    pass
             self.logger.info("swaylock terminated")
         self.swaylock_proc = None
 
@@ -526,7 +509,6 @@ class PomodoroEnforcer:
                         "🔑 USB Override",
                         f"Break overridden (override #{self.state.overrides_today} today)"
                     )
-                    # Remove token so it's single-use per break
                     try:
                         override_path.unlink()
                     except OSError:
@@ -641,7 +623,6 @@ class PomodoroEnforcer:
 
     async def run(self):
         """Start the daemon."""
-        # Clean up stale socket
         if SOCKET_PATH.exists():
             SOCKET_PATH.unlink()
 
@@ -650,10 +631,8 @@ class PomodoroEnforcer:
 
         self.logger.info(f"Pomodoro daemon started, socket: {SOCKET_PATH}")
 
-        # Start state writer
         self._state_writer_task = asyncio.create_task(self._state_writer_loop())
 
-        # Handle signals
         loop = asyncio.get_event_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, lambda: asyncio.create_task(self._shutdown(server)))
@@ -672,7 +651,6 @@ class PomodoroEnforcer:
         server.close()
         if SOCKET_PATH.exists():
             SOCKET_PATH.unlink()
-        # Write final idle state
         self.state.phase = Phase.IDLE
         self.state.enabled = False
         await self._write_state()
