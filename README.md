@@ -118,13 +118,23 @@ Stored at `~/.config/pomodoro-enforcer/config.json`:
   "cycles_before_long": 4,
   "grace_period": 30,
   "unlock_window": 60,
+  "background_dir": "~/.config/pomodoro-enforcer/backgrounds",
+  "background_blur": "10x3",
+  "background_vignette": "0.3:0.5",
   "usb_override_path": "/mnt/override-key/unlock.token",
   "swaylock_extra_args": []
 }
 ```
 
 All durations in seconds. `unlock_window` controls how many seconds before
-break end your password starts working again. Change via `pomoctl.py set <key> <value>`.
+break end your password starts working again.
+
+`background_dir`: drop landscape/nature photos here. The daemon picks one at
+random per break. If empty, falls back to a blurred screenshot of your
+desktop. `background_blur` and `background_vignette` control the screenshot
+fallback effects.
+
+Change via `pomoctl.py set <key> <value>`.
 
 ## Dependencies
 

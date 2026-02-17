@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import signal
 import subprocess
 import sys
@@ -66,6 +67,9 @@ class Config:
     cycles_before_long: int = DEFAULT_CYCLES_BEFORE_LONG
     grace_period: int = LOCK_GRACE_PERIOD
     unlock_window: int = 60  # seconds before break end when password unlock is allowed
+    background_dir: str = str(CONFIG_DIR / "backgrounds")  # dir of break images
+    background_blur: str = "10x3"  # blur for screenshot fallback
+    background_vignette: str = "0.3:0.5"  # vignette overlay
     usb_override_path: str = str(USB_OVERRIDE_PATH)
     swaylock_extra_args: list = field(default_factory=list)
 
@@ -317,6 +321,23 @@ class PomodoroEnforcer:
 
     # ── Screen lock ──────────────────────────────────────────────────────
 
+    _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp"}
+
+    def _pick_background_image(self) -> Optional[str]:
+        """Pick a random image from the background directory, or None."""
+        bg_dir = Path(self.config.background_dir)
+        if not bg_dir.is_dir():
+            return None
+        images = [
+            f for f in bg_dir.iterdir()
+            if f.is_file() and f.suffix.lower() in self._IMAGE_EXTENSIONS
+        ]
+        if not images:
+            return None
+        chosen = random.choice(images)
+        self.logger.info(f"Break background: {chosen.name}")
+        return str(chosen)
+
     def _swaylock_base_args(self) -> list:
         """Common swaylock-effects arguments shared by all lock modes."""
         return [
@@ -328,9 +349,22 @@ class PomodoroEnforcer:
             "--separator-color", "00000000",
         ] + self.config.swaylock_extra_args
 
-    def _swaylock_enforced_cmd(self, remaining_min: int) -> list:
+    def _swaylock_bg_args(self, image_path: Optional[str] = None) -> list:
+        """Background arguments: image with effects, or blurred screenshot fallback."""
+        args = []
+        if image_path:
+            args += ["--image", image_path, "--scaling", "fill"]
+        else:
+            # Blurred screenshot of current desktop
+            args += ["--screenshots"]
+            args += ["--effect-blur", self.config.background_blur]
+        # Apply vignette to both modes — darkens edges, keeps indicator readable
+        args += ["--effect-vignette", self.config.background_vignette]
+        return args
+
+    def _swaylock_enforced_cmd(self, image_path: Optional[str] = None) -> list:
         """swaylock command for the enforced lock period (USB key required)."""
-        return self._swaylock_base_args() + [
+        return self._swaylock_base_args() + self._swaylock_bg_args(image_path) + [
             "--color", "1a1a2eff",
             "--inside-color", "1a1a2eff",
             "--ring-color", "f0a500ff",           # amber ring = enforced
@@ -343,9 +377,9 @@ class PomodoroEnforcer:
             "--indicator-idle-visible",
         ]
 
-    def _swaylock_unlockable_cmd(self) -> list:
+    def _swaylock_unlockable_cmd(self, image_path: Optional[str] = None) -> list:
         """swaylock command for the unlock window (password accepted)."""
-        return self._swaylock_base_args() + [
+        return self._swaylock_base_args() + self._swaylock_bg_args(image_path) + [
             "--color", "0f2b1fff",                  # dark green background
             "--inside-color", "0f2b1fff",
             "--ring-color", "2dcc70ff",             # green ring = unlockable
@@ -362,15 +396,18 @@ class PomodoroEnforcer:
         """Launch swaylock and manage the enforced → unlockable transition."""
         self.logger.info("Locking screen with swaylock-effects")
 
+        # Pick one background image for this entire break
+        image_path = self._pick_background_image()
+
         # Strategy: run swaylock in a loop during the enforced period.
         # If the user unlocks with their password, re-lock immediately.
         # When the unlock window arrives, kill the current swaylock and
         # re-launch with green "password accepted" visuals.
         # USB override can end the break at any point.
         self._usb_task = asyncio.create_task(self._poll_usb_override())
-        asyncio.create_task(self._swaylock_guard())
+        asyncio.create_task(self._swaylock_guard(image_path))
 
-    async def _swaylock_guard(self):
+    async def _swaylock_guard(self, image_path: Optional[str] = None):
         """Manage swaylock lifecycle through enforced and unlockable phases.
 
         Break structure:
@@ -393,9 +430,9 @@ class PomodoroEnforcer:
                 )
 
             if in_unlock_window:
-                cmd = self._swaylock_unlockable_cmd()
+                cmd = self._swaylock_unlockable_cmd(image_path)
             else:
-                cmd = self._swaylock_enforced_cmd(int(remaining // 60))
+                cmd = self._swaylock_enforced_cmd(image_path)
 
             try:
                 self.swaylock_proc = await asyncio.create_subprocess_exec(
