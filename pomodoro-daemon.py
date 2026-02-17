@@ -509,10 +509,6 @@ class PomodoroEnforcer:
                         "🔑 USB Override",
                         f"Break overridden (override #{self.state.overrides_today} today)"
                     )
-                    try:
-                        override_path.unlink()
-                    except OSError:
-                        pass
                     await self._end_break()
                     return
                 await asyncio.sleep(USB_POLL_INTERVAL)
