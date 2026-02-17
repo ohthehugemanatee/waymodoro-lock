@@ -1,0 +1,12 @@
+{
+    "custom/pomodoro": {
+        "exec": "~/.local/bin/pomodoro-waybar.py",
+        "return-type": "json",
+        "interval": 1,
+        "on-click": "~/.local/bin/pomoctl.py toggle",
+        "on-click-right": "~/.local/bin/pomoctl.py skip",
+        "on-click-middle": "~/.local/bin/pomoctl.py pause",
+        "format": "{}",
+        "tooltip": true
+    }
+}

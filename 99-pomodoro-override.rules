@@ -1,0 +1,18 @@
+# /etc/udev/rules.d/99-pomodoro-override.rules
+#
+# Auto-mount the Pomodoro override USB key.
+#
+# Setup:
+#   1. Format a USB stick (any filesystem — ext4, vfat, etc.)
+#   2. Find its UUID: `lsblk -f` or `blkid` after plugging it in
+#   3. Replace YOUR_USB_UUID below with the actual UUID
+#   4. Create the mount point: sudo mkdir -p /mnt/override-key
+#   5. Create the token: mount the USB, then `touch /path/to/mount/unlock.token`
+#   6. Copy this file to /etc/udev/rules.d/
+#   7. Reload: sudo udevadm control --reload-rules
+#
+# The daemon polls /mnt/override-key/unlock.token every 2 seconds during breaks.
+# When found, it ends the break, deletes the token, and logs the override.
+
+ACTION=="add", ENV{ID_FS_UUID}=="YOUR_USB_UUID", RUN+="/usr/bin/systemd-mount --no-block --automount=no --collect /dev/%k /mnt/override-key"
+ACTION=="remove", ENV{ID_FS_UUID}=="YOUR_USB_UUID", RUN+="/usr/bin/systemd-umount /mnt/override-key"
