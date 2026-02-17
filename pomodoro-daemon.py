@@ -17,9 +17,7 @@ import asyncio
 import json
 import logging
 import os
-import random
 import signal
-import string
 import subprocess
 import sys
 import time
@@ -319,61 +317,86 @@ class PomodoroEnforcer:
 
     # ── Screen lock ──────────────────────────────────────────────────────
 
-    async def _lock_screen(self):
-        """Launch swaylock with a random password that the user doesn't know."""
-        # Generate a random password — swaylock will accept this for unlock,
-        # but the user doesn't know it. Only the daemon kills the process.
-        random_pass = "".join(random.choices(string.ascii_letters + string.digits, k=32))
-
-        # Use swaylock's --password flag isn't available, so we use a trick:
-        # pipe the password to swaylock via --indicator-idle-visible and
-        # rely on killing the process to unlock.
-        # Actually, swaylock authenticates via PAM (system password).
-        # The correct approach: use swaylock-effects or run swaylock with
-        # --grace-no-mouse --grace-no-touch and make it unkillable from
-        # the keyboard by grabbing all input.
-        #
-        # Simplest robust approach: swaylock in a mode where we just don't
-        # kill it until the break is over. The user's real password WILL
-        # unlock it — but we immediately re-lock. This creates the right
-        # friction without needing PAM hacks.
-
-        cmd = [
+    def _swaylock_base_args(self) -> list:
+        """Common swaylock-effects arguments shared by all lock modes."""
+        return [
             "swaylock",
-            "--color", "1a1a2eff",
             "--font", "monospace",
-            "--indicator-radius", "100",
+            "--indicator-radius", "120",
             "--indicator-thickness", "7",
-            "--inside-color", "1a1a2eff",
-            "--ring-color", "f0a500ff",
-            "--text-color", "e0e0e0ff",
             "--line-color", "00000000",
-            "--key-hl-color", "00d4ffff",
             "--separator-color", "00000000",
-            "--inside-ver-color", "1a1a2eff",
-            "--ring-ver-color", "00d4ffff",
         ] + self.config.swaylock_extra_args
 
-        self.logger.info("Locking screen with swaylock")
+    def _swaylock_enforced_cmd(self, remaining_min: int) -> list:
+        """swaylock command for the enforced lock period (USB key required)."""
+        return self._swaylock_base_args() + [
+            "--color", "1a1a2eff",
+            "--inside-color", "1a1a2eff",
+            "--ring-color", "f0a500ff",           # amber ring = enforced
+            "--text-color", "f0a500ff",
+            "--key-hl-color", "ff6b6bff",          # red flash on keypress
+            "--inside-ver-color", "1a1a2eff",
+            "--ring-ver-color", "ff6b6bff",         # red ring during verify
+            "--text-ver-color", "ff6b6bff",
+            "--text-wrong-color", "ff6b6bff",
+            "--indicator-idle-visible",
+        ]
 
-        # Strategy: run swaylock in a loop. If the user unlocks it with
-        # their real password, we immediately re-lock. This continues
-        # until the break timer expires or USB override is detected.
+    def _swaylock_unlockable_cmd(self) -> list:
+        """swaylock command for the unlock window (password accepted)."""
+        return self._swaylock_base_args() + [
+            "--color", "0f2b1fff",                  # dark green background
+            "--inside-color", "0f2b1fff",
+            "--ring-color", "2dcc70ff",             # green ring = unlockable
+            "--text-color", "2dcc70ff",
+            "--key-hl-color", "00d4ffff",           # cyan flash on keypress
+            "--inside-ver-color", "0f2b1fff",
+            "--ring-ver-color", "00d4ffff",
+            "--text-ver-color", "00d4ffff",
+            "--text-wrong-color", "ff6b6bff",
+            "--indicator-idle-visible",
+        ]
+
+    async def _lock_screen(self):
+        """Launch swaylock and manage the enforced → unlockable transition."""
+        self.logger.info("Locking screen with swaylock-effects")
+
+        # Strategy: run swaylock in a loop during the enforced period.
+        # If the user unlocks with their password, re-lock immediately.
+        # When the unlock window arrives, kill the current swaylock and
+        # re-launch with green "password accepted" visuals.
+        # USB override can end the break at any point.
         self._usb_task = asyncio.create_task(self._poll_usb_override())
-        asyncio.create_task(self._swaylock_guard(cmd))
+        asyncio.create_task(self._swaylock_guard())
 
-    async def _swaylock_guard(self, cmd: list):
-        """Keep re-locking if user unlocks during the enforced portion of the break.
+    async def _swaylock_guard(self):
+        """Manage swaylock lifecycle through enforced and unlockable phases.
 
         Break structure:
-          [0 ─── enforced (re-lock on unlock) ─── T-unlock_window ─── unlockable ─── T]
-
-        During the enforced window, if swaylock exits (user typed password),
-        we immediately re-launch it. Once we enter the unlock window (final
-        `unlock_window` seconds), swaylock runs normally — user's real
-        password dismisses it and the break ends early.
+          [0 ─── enforced (amber, re-lock) ─── T-unlock_window ─── unlockable (green) ─── T]
         """
+        transitioned_to_unlockable = False
+
         while self.state.phase in (Phase.BREAK_SHORT, Phase.BREAK_LONG):
+            remaining = self.state.remaining()
+            in_unlock_window = remaining <= self.config.unlock_window
+
+            # Pick the right visual mode
+            if in_unlock_window and not transitioned_to_unlockable:
+                transitioned_to_unlockable = True
+                self.logger.info("Entering unlock window — switching to green lock screen")
+                await self._notify(
+                    "🔓 Password unlock available",
+                    "You can now unlock with your password",
+                    urgency="normal"
+                )
+
+            if in_unlock_window:
+                cmd = self._swaylock_unlockable_cmd()
+            else:
+                cmd = self._swaylock_enforced_cmd(int(remaining // 60))
+
             try:
                 self.swaylock_proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -381,16 +404,32 @@ class PomodoroEnforcer:
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
+
+                if not in_unlock_window:
+                    # During enforced period, also schedule a task to kill
+                    # and restart swaylock when the unlock window opens.
+                    # This ensures the visual transition happens even if
+                    # the user doesn't try to unlock.
+                    time_until_unlockable = remaining - self.config.unlock_window
+                    if time_until_unlockable > 0:
+                        transition_task = asyncio.create_task(
+                            self._schedule_swaylock_transition(time_until_unlockable)
+                        )
+
                 await self.swaylock_proc.wait()
+
+                # Cancel transition task if it's still pending
+                if not in_unlock_window and time_until_unlockable > 0:
+                    transition_task.cancel()
 
                 # swaylock exited — figure out why
                 if self.state.phase not in (Phase.BREAK_SHORT, Phase.BREAK_LONG):
-                    break  # daemon killed it (break timer expired or USB override)
+                    break  # daemon killed it (break over or USB override)
 
-                # User unlocked manually. Are we in the unlock window?
+                # User unlocked manually. Check which window we're in.
                 remaining = self.state.remaining()
                 if remaining <= self.config.unlock_window:
-                    # Unlock window — let them out, end the break
+                    # Unlock window — password unlock is legitimate
                     self.logger.info(
                         f"User unlocked in final {self.config.unlock_window}s window "
                         f"({remaining:.0f}s remaining) — ending break"
@@ -406,6 +445,16 @@ class PomodoroEnforcer:
                     await asyncio.sleep(0.5)
             except asyncio.CancelledError:
                 break
+
+    async def _schedule_swaylock_transition(self, delay: float):
+        """Wait, then kill swaylock so the guard loop restarts it with new visuals."""
+        try:
+            await asyncio.sleep(delay)
+            if self.swaylock_proc and self.swaylock_proc.returncode is None:
+                self.logger.info("Transition timer fired — restarting swaylock with unlock visuals")
+                self.swaylock_proc.terminate()
+        except asyncio.CancelledError:
+            pass
 
     async def _kill_swaylock(self):
         """Terminate swaylock gracefully."""
