@@ -176,6 +176,7 @@ class PomodoroEnforcer:
         self._phase_task: Optional[asyncio.Task] = None
         self._usb_task: Optional[asyncio.Task] = None
         self._state_writer_task: Optional[asyncio.Task] = None
+        self._break_ending: bool = False  # set True to tell guard loop to stop
         self.logger = self._setup_logging()
 
     def _setup_logging(self) -> logging.Logger:
@@ -282,6 +283,7 @@ class PomodoroEnforcer:
 
     async def _enter_break(self):
         """Lock screen and start break."""
+        self._break_ending = False
         is_long = (self.state.cycle % self.config.cycles_before_long == 0)
         duration = self.config.long_break if is_long else self.config.short_break
         self.state.phase = Phase.BREAK_LONG if is_long else Phase.BREAK_SHORT
@@ -295,6 +297,7 @@ class PomodoroEnforcer:
 
     async def _end_break(self):
         """Unlock screen, advance cycle."""
+        self._break_ending = True
         await self._kill_swaylock()
         self.state.total_completed += 1
         self.state.cycle += 1
@@ -401,7 +404,7 @@ class PomodoroEnforcer:
         """
         transitioned_to_unlockable = False
 
-        while self.state.phase in (Phase.BREAK_SHORT, Phase.BREAK_LONG):
+        while self.state.phase in (Phase.BREAK_SHORT, Phase.BREAK_LONG) and not self._break_ending:
             remaining = self.state.remaining()
             in_unlock_window = remaining <= self.config.unlock_window
 
@@ -442,8 +445,11 @@ class PomodoroEnforcer:
                     transition_task.cancel()
 
                 # swaylock exited — figure out why
+                if self._break_ending:
+                    break  # USB override or timer ended the break
+
                 if self.state.phase not in (Phase.BREAK_SHORT, Phase.BREAK_LONG):
-                    break  # daemon killed it (break over or USB override)
+                    break  # phase already changed
 
                 # User unlocked manually. Check which window we're in.
                 remaining = self.state.remaining()
@@ -509,6 +515,10 @@ class PomodoroEnforcer:
                         "🔑 USB Override",
                         f"Break overridden (override #{self.state.overrides_today} today)"
                     )
+                    try:
+                        override_path.unlink()
+                    except OSError:
+                        pass
                     await self._end_break()
                     return
                 await asyncio.sleep(USB_POLL_INTERVAL)
