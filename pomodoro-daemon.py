@@ -67,6 +67,7 @@ class Config:
     long_break: int = DEFAULT_LONG_BREAK
     cycles_before_long: int = DEFAULT_CYCLES_BEFORE_LONG
     grace_period: int = LOCK_GRACE_PERIOD
+    unlock_window: int = 60  # seconds before break end when password unlock is allowed
     usb_override_path: str = str(USB_OVERRIDE_PATH)
     swaylock_extra_args: list = field(default_factory=list)
 
@@ -122,7 +123,7 @@ class State:
         m, s = divmod(r, 60)
         return f"{m:02d}:{s:02d}"
 
-    def to_waybar(self) -> dict:
+    def to_waybar(self, unlock_window: int = 0) -> dict:
         """Output format for waybar custom module (JSON)."""
         phase = self.phase.value
         remaining = self._format_remaining()
@@ -144,9 +145,18 @@ class State:
             }
         if self.phase in (Phase.BREAK_SHORT, Phase.BREAK_LONG):
             kind = "Long break" if self.phase == Phase.BREAK_LONG else "Short break"
+            r = self.remaining()
+            if unlock_window and r <= unlock_window:
+                unlock_note = " (password unlock available)"
+            elif unlock_window:
+                enforced_remaining = int(r - unlock_window)
+                m, s = divmod(enforced_remaining, 60)
+                unlock_note = f" (unlock in {m:02d}:{s:02d})"
+            else:
+                unlock_note = ""
             return {
                 "text": f"☕ {remaining}",
-                "tooltip": f"{kind} — {remaining} remaining (USB key to override)",
+                "tooltip": f"{kind} — {remaining} remaining{unlock_note}",
                 "class": "break",
             }
         if self.phase == Phase.PAUSED:
@@ -353,7 +363,16 @@ class PomodoroEnforcer:
         asyncio.create_task(self._swaylock_guard(cmd))
 
     async def _swaylock_guard(self, cmd: list):
-        """Keep re-locking if user manages to unlock during break."""
+        """Keep re-locking if user unlocks during the enforced portion of the break.
+
+        Break structure:
+          [0 ─── enforced (re-lock on unlock) ─── T-unlock_window ─── unlockable ─── T]
+
+        During the enforced window, if swaylock exits (user typed password),
+        we immediately re-launch it. Once we enter the unlock window (final
+        `unlock_window` seconds), swaylock runs normally — user's real
+        password dismisses it and the break ends early.
+        """
         while self.state.phase in (Phase.BREAK_SHORT, Phase.BREAK_LONG):
             try:
                 self.swaylock_proc = await asyncio.create_subprocess_exec(
@@ -363,12 +382,28 @@ class PomodoroEnforcer:
                     stderr=asyncio.subprocess.DEVNULL,
                 )
                 await self.swaylock_proc.wait()
-                # swaylock exited — either we killed it (break over) or user unlocked
+
+                # swaylock exited — figure out why
                 if self.state.phase not in (Phase.BREAK_SHORT, Phase.BREAK_LONG):
-                    break  # break is over, don't re-lock
-                # User unlocked during break — re-lock after tiny delay
-                self.logger.info("User unlocked during break — re-locking")
-                await asyncio.sleep(0.5)
+                    break  # daemon killed it (break timer expired or USB override)
+
+                # User unlocked manually. Are we in the unlock window?
+                remaining = self.state.remaining()
+                if remaining <= self.config.unlock_window:
+                    # Unlock window — let them out, end the break
+                    self.logger.info(
+                        f"User unlocked in final {self.config.unlock_window}s window "
+                        f"({remaining:.0f}s remaining) — ending break"
+                    )
+                    await self._end_break()
+                    return
+                else:
+                    # Enforced period — re-lock
+                    self.logger.info(
+                        f"User unlocked during enforced period "
+                        f"({remaining:.0f}s remaining) — re-locking"
+                    )
+                    await asyncio.sleep(0.5)
             except asyncio.CancelledError:
                 break
 
@@ -434,7 +469,7 @@ class PomodoroEnforcer:
         """Write current state to file for waybar to read."""
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         try:
-            data = json.dumps(self.state.to_waybar())
+            data = json.dumps(self.state.to_waybar(self.config.unlock_window))
             STATE_FILE.write_text(data)
         except Exception as e:
             self.logger.error(f"Failed to write state: {e}")
@@ -473,7 +508,7 @@ class PomodoroEnforcer:
         if cmd == "status":
             return self.state.to_dict()
         elif cmd == "waybar":
-            return self.state.to_waybar()
+            return self.state.to_waybar(self.config.unlock_window)
         elif cmd == "start":
             await self.start()
             return {"ok": True, "phase": self.state.phase.value}

@@ -1,11 +1,11 @@
-# Waymodoro Lock - a Pomodoro enforcer
+# Pomodoro Enforcer
 
 A Pomodoro timer for sway/Wayland that actually forces you to take breaks.
 
 ## Problem
 
 Standard Pomodoro timers rely on willpower to stop working when the timer
-rings. For anyone with hyperfocus tendencies, this
+rings. For anyone with hyperfocus tendencies (ADHD, autism, etc.), this
 doesn't work — "just one more thing" loops eat hours.
 
 ## Solution
@@ -57,11 +57,13 @@ immediately re-locks. The only ways to end a break early:
                     ↓ timer expires
                   BREAK (screen locked)
                     │
-                    ├─ timer expires → WORK (next cycle)
-                    └─ USB key detected → WORK (next cycle, override logged)
+                    ├─ first 4min: enforced lock (re-locks if you type password)
+                    ├─ final 1min: password unlock allowed (you're ready? go)
+                    ├─ USB key: override at any point during break
+                    └─ timer expires → WORK (next cycle)
 ```
 
-After every 4th work session, BREAK is 15 minutes instead of 5.
+After every 4th work session, BREAK is 15 minutes (enforced for 14, unlockable for 1).
 
 ## Files
 
@@ -115,12 +117,14 @@ Stored at `~/.config/pomodoro-enforcer/config.json`:
   "long_break": 900,
   "cycles_before_long": 4,
   "grace_period": 30,
+  "unlock_window": 60,
   "usb_override_path": "/mnt/override-key/unlock.token",
   "swaylock_extra_args": []
 }
 ```
 
-All durations in seconds. Change via `pomoctl.py set <key> <value>`.
+All durations in seconds. `unlock_window` controls how many seconds before
+break end your password starts working again. Change via `pomoctl.py set <key> <value>`.
 
 ## Dependencies
 
@@ -132,10 +136,13 @@ All durations in seconds. Change via `pomoctl.py set <key> <value>`.
 
 ## Known Limitations
 
-- The re-lock strategy means there's a ~0.5s window between user unlock and
-  re-lock. This is intentional friction — if you're physically at your
-  keyboard furiously typing your password to unlock during a 5-minute break,
-  that's a signal to use the USB key and take a walk instead.
+- During the enforced portion of breaks, there's a ~0.5s gap between user
+  unlock and re-lock. This is by design — you'll see your desktop flash
+  briefly, then lock again. The waybar tooltip shows when password unlock
+  becomes available.
+- During the unlock window (final 60s by default), your normal password
+  ends the break immediately. This is the "I've genuinely rested, let me
+  back" escape valve that doesn't require the USB key.
 - The daemon must run as a user service (not root) to access your Wayland
   session and swaylock.
 - `ProtectHome=read-only` in the service file means the daemon can't write
