@@ -259,8 +259,16 @@ class PomodoroEnforcer:
         else:
             await self.start()
 
+    def _cancel_phase_task(self):
+        """Cancel the current phase timer if it isn't the calling task."""
+        current = asyncio.current_task()
+        if self._phase_task and self._phase_task is not current and not self._phase_task.done():
+            self._phase_task.cancel()
+        self._phase_task = None
+
     async def _enter_work(self):
         """Begin a work session."""
+        self._cancel_phase_task()
         self.state.phase = Phase.WORK
         self.state.phase_start = time.time()
         self.state.phase_duration = self.config.work_duration
@@ -270,6 +278,7 @@ class PomodoroEnforcer:
 
     async def _enter_grace(self):
         """Grace period before screen lock."""
+        self._cancel_phase_task()
         self.state.phase = Phase.GRACE
         self.state.phase_start = time.time()
         self.state.phase_duration = self.config.grace_period
@@ -283,6 +292,7 @@ class PomodoroEnforcer:
 
     async def _enter_break(self):
         """Lock screen and start break."""
+        self._cancel_phase_task()
         self._break_ending = False
         is_long = (self.state.cycle % self.config.cycles_before_long == 0)
         duration = self.config.long_break if is_long else self.config.short_break
@@ -308,6 +318,7 @@ class PomodoroEnforcer:
     async def _phase_timer(self, duration: float):
         """Sleep for the phase duration, then trigger the next transition."""
         try:
+            self.logger.info(f"Starting phase timer for {duration:.0f}s")
             await asyncio.sleep(duration)
         except asyncio.CancelledError:
             return
